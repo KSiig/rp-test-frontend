@@ -1,3 +1,4 @@
 0
 feat: searchable dropdowns
 feat: benchmark page
+feat: workspace switcher in the header
