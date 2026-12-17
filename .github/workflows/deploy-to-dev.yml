@@ -1,0 +1,56 @@
+name: Deploy to dev
+
+# Stand-in for build + deploy to dev. No image is built: the commit sha stands in for the image tag.
+# The commit it writes to the infra repo carries the titles of the app commits it deploys, so the
+# infra repo's release PR lists them.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-to-dev
+  cancel-in-progress: false
+
+env:
+  APP: frontend
+  MANIFEST: apps/frontend/base/deployment.yaml
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Commit the new version to the infra repo
+        env:
+          INFRA_DEPLOY_KEY: ${{ secrets.INFRA_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          install -m 600 /dev/null "$RUNNER_TEMP/key"
+          printf '%s\n' "$INFRA_DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          new="$(git rev-parse --short HEAD)"
+          for attempt in 1 2 3 4 5; do
+            rm -rf infra
+            git clone -q --depth 1 git@github.com:KSiig/rp-test-infra.git infra
+            old="$(sed -n 's/.*app-version: "\(.*\)"/\1/p' "infra/$MANIFEST")"
+            if [ "$old" = "$new" ]; then echo "Already deployed."; exit 0; fi
+            if [ "$old" = "none" ] || ! git cat-file -e "$old^{commit}" 2>/dev/null; then range="HEAD"; else range="$old..HEAD"; fi
+            # One conventional line per app commit, oldest first: "feat: x" becomes "feat($APP): x (repo@sha)".
+            git log --reverse --format='%s|%h' "$range" > "$RUNNER_TEMP/subjects"
+            : > "$RUNNER_TEMP/msg"
+            while IFS='|' read -r subject sha; do
+              line="$(printf '%s' "$subject" | sed -E "s/^([a-z]+)(\([^)]*\))?(!?): /\1($APP)\3: /") ($GITHUB_REPOSITORY@$sha)"
+              printf '%s\n\n' "$line" >> "$RUNNER_TEMP/msg"
+            done < "$RUNNER_TEMP/subjects"
+            sed -i "s/app-version: \".*\"/app-version: \"$new\"/" "infra/$MANIFEST"
+            git -C infra -c user.name="rp-test deploy" -c user.email="deploy@example.invalid" commit -q -F "$RUNNER_TEMP/msg" -- "$MANIFEST"
+            if git -C infra push -q origin main; then echo "Deployed $new to dev."; exit 0; fi
+            echo "Push raced with another commit, retrying."
+          done
+          exit 1
